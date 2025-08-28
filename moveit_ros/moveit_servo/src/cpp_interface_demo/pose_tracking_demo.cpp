@@ -46,6 +46,8 @@
 #include <moveit_servo/servo_parameters.h>
 #include <moveit_servo/make_shared_from_pool.h>
 #include <thread>
+#include <atomic>
+#include <chrono>
 
 static const rclcpp::Logger LOGGER = rclcpp::get_logger("moveit_servo.pose_tracking_demo");
 
@@ -156,31 +158,42 @@ int main(int argc, char** argv)
   // waypoints
   tracker.resetTargetPose();
 
-  // Publish target pose
-  target_pose.header.stamp = node->now();
-  target_pose_pub->publish(target_pose);
+  RCLCPP_INFO(LOGGER, "Pose tracking demo is ready! Listening for target poses on /target_pose topic...");
+  RCLCPP_INFO(LOGGER, "Publish geometry_msgs/PoseStamped messages to /target_pose to move the robot");
+  RCLCPP_INFO(LOGGER, "Demo running continuously. Press Ctrl+C to stop.");
 
-  // Run the pose tracking in a new thread
-  std::thread move_to_pose_thread([&tracker, &lin_tol, &rot_tol] {
-    moveit_servo::PoseTrackingStatusCode tracking_status =
-        tracker.moveToPose(lin_tol, rot_tol, 0.1 /* target pose timeout */);
-    RCLCPP_INFO_STREAM(LOGGER, "Pose tracker exited with status: "
-                                   << moveit_servo::POSE_TRACKING_STATUS_CODE_MAP.at(tracking_status));
+  // Flag to control the continuous loop
+  std::atomic<bool> keep_running(true);
+
+  // Run the pose tracking in a new thread with continuous operation
+  std::thread move_to_pose_thread([&tracker, &lin_tol, &rot_tol, &keep_running] {
+    while (keep_running.load() && rclcpp::ok())
+    {
+      moveit_servo::PoseTrackingStatusCode tracking_status =
+          tracker.moveToPose(lin_tol, rot_tol, 10.0 /* target pose timeout - increased for continuous operation */);
+      
+      // Log status if not success (to avoid spam)
+      if (tracking_status != moveit_servo::PoseTrackingStatusCode::SUCCESS)
+      {
+        RCLCPP_INFO_STREAM(LOGGER, "Pose tracker status: "
+                                       << moveit_servo::POSE_TRACKING_STATUS_CODE_MAP.at(tracking_status));
+      }
+      
+      // Small delay before next iteration
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    RCLCPP_INFO(LOGGER, "Pose tracking thread terminated");
   });
 
-  rclcpp::WallRate loop_rate(50);
-  for (size_t i = 0; i < 500; ++i)
+  // Keep the main thread alive
+  rclcpp::WallRate loop_rate(10); // Lower rate for main loop
+  while (rclcpp::ok() && keep_running.load())
   {
-    // Modify the pose target a little bit each cycle
-    // This is a dynamic pose target
-    target_pose.pose.position.z += 0.0004;
-    target_pose.header.stamp = node->now();
-    target_pose_pub->publish(target_pose);
-
     loop_rate.sleep();
   }
 
-  // Make sure the tracker is stopped and clean up
+  // Stop the tracking thread
+  keep_running.store(false);
   move_to_pose_thread.join();
 
   // Kill executor thread before shutdown
